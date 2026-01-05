@@ -1,0 +1,280 @@
+Yes, absolutely. Using OAuth (specifically the **Authorization Code Flow with PKCE**) is the "Pro" way to do this.
+
+It is significantly more complex to set up because you have to register an application with GitHub and handle cryptographic security challenges in the browser, but the user experience is much better: they just click "Login with GitHub" and never have to copy/paste tokens.
+
+Here is how to implement it.
+
+### Phase 1: Setup GitHub OAuth App
+
+You need to tell GitHub that your HTML file is allowed to ask for permissions.
+
+1.  Go to GitHub Settings -> **Developer settings** -> **OAuth Apps** -> **New OAuth App**.
+2.  **Application name:** Codespace Dashboard (or whatever you want).
+3.  **Homepage URL:** The URL where you will host this file (e.g., `https://your-username.github.io/codespace-dashboard/`).
+4.  **Authorization callback URL:** **Must be exactly the same as the Homepage URL**. (If you are testing locally, you might need `http://127.0.0.1:5500`, but for the final tool, use the GitHub Pages URL).
+5.  Click **Register application**.
+6.  Copy the **Client ID** (e.g., `Iv1...`). You won't need the Client Secret because we are using PKCE.
+
+---
+
+### Phase 2: The OAuth HTML/JS Code
+
+This is a complete, single-file solution. It handles the Login, the Token Exchange, and the Dashboard all in one.
+
+Save this as `index.html`. **You must update the `CLIENT_ID` variable near the top.**
+
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OAuth Codespace Dashboard</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background-color: #0d1117; color: #c9d1d9; padding: 2rem; }
+        .container { max-width: 800px; margin: 0 auto; }
+        h1 { color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 10px; }
+        
+        .center-screen { text-align: center; margin-top: 100px; }
+        .btn { background-color: #238636; color: white; border: none; padding: 12px 24px; border-radius: 6px; cursor: pointer; font-size: 1.1rem; font-weight: 600; display: inline-flex; align-items: center; gap: 10px; }
+        .btn:hover { background-color: #2ea043; }
+        
+        .codespace-list { list-style: none; padding: 0; margin-top: 20px; }
+        .codespace-item { background: #161b22; border: 1px solid #30363d; padding: 15px; margin-bottom: 10px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; }
+        .cs-info h3 { margin: 0; color: #58a6ff; }
+        .cs-info p { margin: 5px 0 0; color: #8b949e; font-size: 0.9rem; }
+        .actions { display: flex; gap: 10px; align-items: center; }
+        input.port-input { width: 70px; padding: 5px; background: #0d1117; border: 1px solid #30363d; color: white; border-radius: 4px; text-align: center; }
+        .link-btn { background-color: #1f6feb; padding: 6px 12px; font-size: 0.9rem; }
+        .link-btn:hover { background-color: #388bfd; }
+        .logout { margin-top: 20px; font-size: 0.8rem; color: #8b949e; cursor: pointer; text-decoration: underline; }
+        
+        .hidden { display: none; }
+        .error { color: #f85149; background: #161b22; border: 1px solid #f85149; padding: 10px; border-radius: 6px; margin-bottom: 20px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>My Codespaces</h1>
+    <div id="error-msg" class="error hidden"></div>
+
+    <!-- Login View -->
+    <div id="login-view" class="center-screen">
+        <p style="margin-bottom: 20px;">Securely access your codespaces using GitHub OAuth.</p>
+        <button class="btn" onclick="login()">
+            <svg height="24" viewBox="0 0 16 16" version="1.1" width="24" fill="white"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
+            Login with GitHub
+        </button>
+    </div>
+
+    <!-- Dashboard View -->
+    <div id="dashboard-view" class="hidden">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <h3>Active Codespaces</h3>
+            <span class="logout" onclick="logout()">Logout</span>
+        </div>
+        <ul id="cs-list" class="codespace-list"></ul>
+    </div>
+</div>
+
+<script>
+    // ================= CONFIGURATION =================
+    // REPLACE THIS WITH YOUR CLIENT ID FROM GITHUB OAUTH APP SETTINGS
+    const CLIENT_ID = 'YOUR_GITHUB_CLIENT_ID_HERE'; 
+    
+    // This MUST match the "Authorization callback URL" in your GitHub App settings
+    // If you are hosting on GitHub Pages, it looks like: https://username.github.io/repo-name/
+    const REDIRECT_URI = window.location.href.split('?')[0]; 
+    // ==================================================
+
+    // 1. PKCE Helpers (Generate Code Verifier & Challenge)
+    async function generatePKCE() {
+        const array = new Uint8Array(32);
+        window.crypto.getRandomValues(array);
+        const verifier = base64URLEncode(array);
+        
+        const hash = await window.crypto.subtle.digest('SHA-256', textToBuffer(verifier));
+        const challenge = base64URLEncode(hash);
+
+        return { verifier, challenge };
+    }
+
+    function base64URLEncode(buffer) {
+        let str = '';
+        const bytes = new Uint8Array(buffer);
+        const len = bytes.byteLength;
+        for (let i = 0; i < len; i++) {
+            str += String.fromCharCode(bytes[i]);
+        }
+        return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function textToBuffer(str) {
+        return new TextEncoder().encode(str);
+    }
+
+    // 2. Login Flow
+    async function login() {
+        const { verifier, challenge } = await generatePKCE();
+        
+        // Store verifier in session storage for the callback
+        sessionStorage.setItem('pkce_verifier', verifier);
+
+        const params = new URLSearchParams({
+            client_id: CLIENT_ID,
+            redirect_uri: REDIRECT_URI,
+            scope: 'codespace', 
+            response_type: 'code',
+            state: Math.random().toString(36).substring(7),
+            code_challenge: challenge,
+            code_challenge_method: 'S256'
+        });
+
+        window.location.href = `https://github.com/login/oauth/authorize?${params.toString()}`;
+    }
+
+    // 3. Callback Handling (Swap Code for Token)
+    async function handleCallback() {
+        const params = new URLSearchParams(window.location.search);
+        const code = params.get('code');
+        const verifier = sessionStorage.getItem('pkce_verifier');
+
+        if (code && verifier) {
+            try {
+                const response = await fetch('https://github.com/login/oauth/access_token', {
+                    method: 'POST',
+                    headers: {
+                        'Accept': 'application/json',
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        client_id: CLIENT_ID,
+                        redirect_uri: REDIRECT_URI,
+                        code: code,
+                        code_verifier: verifier
+                    })
+                });
+
+                const data = await response.json();
+
+                if (data.access_token) {
+                    sessionStorage.setItem('access_token', data.access_token);
+                    // Clean URL
+                    window.history.replaceState({}, document.title, REDIRECT_URI);
+                    initApp();
+                } else {
+                    showError('Failed to retrieve token.');
+                }
+            } catch (err) {
+                showError('Error during authentication: ' + err.message);
+            }
+        }
+    }
+
+    function logout() {
+        sessionStorage.clear();
+        window.location.reload();
+    }
+
+    function showError(msg) {
+        const el = document.getElementById('error-msg');
+        el.innerText = msg;
+        el.classList.remove('hidden');
+    }
+
+    // 4. App Logic (Fetch Codespaces)
+    async function initApp() {
+        const token = sessionStorage.getItem('access_token');
+
+        if (!token) {
+            document.getElementById('login-view').classList.remove('hidden');
+            return;
+        }
+
+        // Hide login, show loading (optional, skipping for brevity)
+        document.getElementById('login-view').classList.add('hidden');
+        document.getElementById('dashboard-view').classList.remove('hidden');
+
+        try {
+            const response = await fetch('https://api.github.com/user/codespaces', {
+                headers: {
+                    'Authorization': `token ${token}`,
+                    'Accept': 'application/vnd.github+json'
+                }
+            });
+
+            if (!response.ok) throw new Error('API Error');
+
+            const data = await response.json();
+            renderList(data);
+        } catch (err) {
+            showError('Could not load codespaces. You may need to re-login.');
+            logout();
+        }
+    }
+
+    function renderList(codespaces) {
+        const list = document.getElementById('cs-list');
+        list.innerHTML = '';
+        
+        const running = codespaces.filter(cs => cs.state === 'Available');
+
+        if (running.length === 0) {
+            list.innerHTML = '<li style="color:#8b949e; padding:10px;">No running codespaces found.</li>';
+            return;
+        }
+
+        running.forEach(cs => {
+            const li = document.createElement('li');
+            li.className = 'codespace-item';
+            li.innerHTML = `
+                <div class="cs-info">
+                    <h3>${cs.name}</h3>
+                    <p>${cs.repository.name}</p>
+                </div>
+                <div class="actions">
+                    <input type="number" class="port-input" id="port-${cs.name}" value="3000">
+                    <button class="btn link-btn" onclick="openPort('${cs.name}')">Open</button>
+                </div>
+            `;
+            list.appendChild(li);
+        });
+    }
+
+    function openPort(name) {
+        const port = document.getElementById(`port-${name}`).value;
+        const url = `https://${name}-${port}.app.github.dev`;
+        window.open(url, '_blank');
+    }
+
+    // Initialize on Load
+    window.addEventListener('load', () => {
+        // Check if we are returning from GitHub with a code
+        if (window.location.search.includes('code=')) {
+            handleCallback();
+        } else {
+            initApp();
+        }
+    });
+
+</script>
+</body>
+</html>
+```
+
+### How to Deploy This
+
+1.  **Update the Code:** Paste your **Client ID** into the `CLIENT_ID` variable at the top of the script.
+2.  **Host it:** Upload this `index.html` to a GitHub Repository.
+3.  **GitHub Pages:** Go to Repo Settings -> Pages -> Set Source to `main` (or `master`) branch.
+4.  **Test:** Visit the URL GitHub gives you. It will likely look like `https://your-username.github.io/your-repo/`.
+    *   *Note:* Ensure this URL matches exactly what you put in the GitHub OAuth App "Callback URL" setting.
+
+### How it works for "Other Users"
+
+Because we are using **OAuth**:
+1.  **User A** visits the page -> Clicks Login -> Logs in as User A -> Gets Token for User A -> Sees User A's Codespaces.
+2.  **User B** visits the page -> Clicks Login -> Logs in as User B -> Gets Token for User B -> Sees User B's Codespaces.
+
+The HTML file is exactly the same, but the `sessionStorage` (where the token lives) is unique to each user's browser.
